@@ -68,20 +68,13 @@ fun PlayerScreen(state: UiState, vm: PlayerViewModel, onBack: () -> Unit) {
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Spacer(Modifier.weight(1f))
-            Box(
-                Modifier
-                    .size(260.dp)
-                    .clip(RoundedCornerShape(24.dp))
-                    .background(MaterialTheme.colorScheme.secondaryContainer),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    Icons.Default.MusicNote,
-                    contentDescription = null,
-                    modifier = Modifier.size(120.dp),
-                    tint = MaterialTheme.colorScheme.onSecondaryContainer
-                )
-            }
+            CoverImage(
+                uri = state.currentUri,
+                maxSizePx = 700,
+                modifier = Modifier.size(260.dp),
+                iconSize = 120.dp,
+                corner = 24.dp
+            )
             Spacer(Modifier.height(24.dp))
             Text(
                 state.currentTitle ?: "—",

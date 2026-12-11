@@ -1,6 +1,7 @@
 package com.alex.musicplayer
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,15 +13,12 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowDownward
-import androidx.compose.material.icons.filled.ArrowUpward
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -40,15 +38,34 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
+import kotlinx.coroutines.delay
+
+/** Состояние перетаскивания трека в списке. */
+private class ReorderState {
+    var draggingKey by mutableStateOf<String?>(null)
+    var dragOffset by mutableFloatStateOf(0f)
+    var startTop = 0
+    var pendingIndex = -1
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -57,33 +74,79 @@ fun LibraryScreen(
     vm: PlayerViewModel,
     onPickFolder: () -> Unit,
     onOpenPlayer: () -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenSettings: (Offset) -> Unit
 ) {
-    var editMode by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
+    val reorder = remember { ReorderState() }
+    val haptic = LocalHapticFeedback.current
+    var settingsCenter by remember { mutableStateOf(Offset.Zero) }
+
+    // Один шаг перетаскивания: если центр трека зашёл на соседний — меняем их местами.
+    val step: () -> Unit = {
+        val key = reorder.draggingKey
+        if (key != null) {
+            val infos = listState.layoutInfo.visibleItemsInfo
+            val dragged = infos.firstOrNull { it.key == key }
+            if (dragged != null) {
+                if (reorder.pendingIndex == dragged.index) reorder.pendingIndex = -1
+                if (reorder.pendingIndex == -1) {
+                    val center = reorder.startTop + reorder.dragOffset + dragged.size / 2f
+                    val target = infos.firstOrNull {
+                        it.key != key && center >= it.offset && center < it.offset + it.size
+                    }
+                    if (target != null) {
+                        reorder.pendingIndex = target.index
+                        vm.move(dragged.index, target.index)
+                    }
+                }
+            }
+        }
+    }
+
+    val endDrag: () -> Unit = {
+        if (reorder.draggingKey != null) {
+            reorder.draggingKey = null
+            reorder.dragOffset = 0f
+            vm.finishDrag()
+        }
+    }
+
+    // Автопрокрутка, пока трек держат у верхнего/нижнего края.
+    LaunchedEffect(reorder.draggingKey) {
+        if (reorder.draggingKey == null) return@LaunchedEffect
+        while (true) {
+            val info = listState.layoutInfo
+            val dragged = info.visibleItemsInfo.firstOrNull { it.key == reorder.draggingKey }
+            if (dragged != null) {
+                val top = reorder.startTop + reorder.dragOffset
+                val bottom = top + dragged.size
+                val height = info.viewportSize.height
+                val delta = when {
+                    top < 100f -> -14f
+                    bottom > height - 100f -> 14f
+                    else -> 0f
+                }
+                if (delta != 0f) {
+                    listState.dispatchRawDelta(delta)
+                    step()
+                }
+            }
+            delay(16)
+        }
+    }
 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = {
-                    Text(
-                        state.folderName ?: "Мой плеер",
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                },
+                title = { Text("Мой плеер") },
                 actions = {
-                    if (state.tracks.isNotEmpty()) {
-                        IconButton(onClick = { editMode = !editMode }) {
-                            Icon(
-                                if (editMode) Icons.Default.Check else Icons.Default.Edit,
-                                contentDescription = "Изменить порядок"
-                            )
-                        }
-                    }
                     IconButton(onClick = { vm.rescanNow() }) {
                         Icon(Icons.Default.Refresh, contentDescription = "Обновить список")
                     }
-                    IconButton(onClick = onOpenSettings) {
+                    IconButton(
+                        onClick = { onOpenSettings(settingsCenter) },
+                        modifier = Modifier.onGloballyPositioned { settingsCenter = it.boundsInRoot().center }
+                    ) {
                         Icon(Icons.Default.Settings, contentDescription = "Настройки")
                     }
                 }
@@ -110,18 +173,60 @@ fun LibraryScreen(
                     buttonText = "Выбрать другую папку",
                     onClick = onPickFolder
                 )
-                else -> LazyColumn(Modifier.fillMaxSize()) {
+                else -> LazyColumn(
+                    state = listState,
+                    userScrollEnabled = reorder.draggingKey == null,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(Unit) {
+                            detectDragGesturesAfterLongPress(
+                                onDragStart = { offset ->
+                                    val y = offset.y.toInt()
+                                    val item = listState.layoutInfo.visibleItemsInfo.firstOrNull {
+                                        y >= it.offset && y < it.offset + it.size
+                                    }
+                                    val key = item?.key as? String
+                                    if (item != null && key != null) {
+                                        reorder.draggingKey = key
+                                        reorder.dragOffset = 0f
+                                        reorder.startTop = item.offset
+                                        reorder.pendingIndex = -1
+                                        vm.startDrag()
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    }
+                                },
+                                onDrag = { change, amount ->
+                                    change.consume()
+                                    if (reorder.draggingKey != null) {
+                                        reorder.dragOffset += amount.y
+                                        step()
+                                    }
+                                },
+                                onDragEnd = { endDrag() },
+                                onDragCancel = { endDrag() }
+                            )
+                        }
+                ) {
                     itemsIndexed(state.tracks, key = { _, t -> t.uri }) { index, track ->
+                        val isDragging = track.uri == reorder.draggingKey
                         TrackRow(
-                            modifier = Modifier.animateItem(),
+                            modifier = if (isDragging) {
+                                Modifier
+                                    .zIndex(1f)
+                                    .graphicsLayer {
+                                        val info = listState.layoutInfo.visibleItemsInfo
+                                            .firstOrNull { it.key == track.uri }
+                                        translationY = if (info != null) {
+                                            reorder.startTop + reorder.dragOffset - info.offset
+                                        } else 0f
+                                    }
+                            } else {
+                                Modifier.animateItem()
+                            },
                             track = track,
                             isCurrent = track.uri == state.currentUri,
-                            editMode = editMode,
-                            canUp = index > 0,
-                            canDown = index < state.tracks.lastIndex,
-                            onClick = { vm.playTrack(index) },
-                            onUp = { vm.move(index, index - 1) },
-                            onDown = { vm.move(index, index + 1) }
+                            isDragging = isDragging,
+                            onClick = { vm.playTrack(index) }
                         )
                     }
                 }
@@ -150,40 +255,26 @@ private fun TrackRow(
     modifier: Modifier,
     track: Track,
     isCurrent: Boolean,
-    editMode: Boolean,
-    canUp: Boolean,
-    canDown: Boolean,
-    onClick: () -> Unit,
-    onUp: () -> Unit,
-    onDown: () -> Unit
+    isDragging: Boolean,
+    onClick: () -> Unit
 ) {
     ListItem(
         modifier = modifier.clickable(onClick = onClick),
+        shadowElevation = if (isDragging) 8.dp else 0.dp,
         colors = ListItemDefaults.colors(
-            containerColor = if (isCurrent) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent
+            containerColor = when {
+                isDragging -> MaterialTheme.colorScheme.surfaceVariant
+                isCurrent -> MaterialTheme.colorScheme.secondaryContainer
+                else -> Color.Transparent
+            }
         ),
         leadingContent = {
-            Icon(
-                Icons.Default.MusicNote,
-                contentDescription = null,
-                tint = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            CoverImage(track.uri, maxSizePx = 128, modifier = Modifier.size(48.dp), iconSize = 24.dp)
         },
         headlineContent = { Text(track.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
         supportingContent = { Text(track.artist, maxLines = 1, overflow = TextOverflow.Ellipsis) },
         trailingContent = {
-            if (editMode) {
-                Row {
-                    IconButton(onClick = onUp, enabled = canUp) {
-                        Icon(Icons.Default.ArrowUpward, contentDescription = "Выше")
-                    }
-                    IconButton(onClick = onDown, enabled = canDown) {
-                        Icon(Icons.Default.ArrowDownward, contentDescription = "Ниже")
-                    }
-                }
-            } else {
-                Text(formatTime(track.durationMs), style = MaterialTheme.typography.bodySmall)
-            }
+            Text(formatTime(track.durationMs), style = MaterialTheme.typography.bodySmall)
         }
     )
 }
@@ -200,6 +291,8 @@ private fun MiniPlayer(state: UiState, vm: PlayerViewModel, onClick: () -> Unit)
                 Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                CoverImage(state.currentUri, maxSizePx = 128, modifier = Modifier.size(44.dp), iconSize = 22.dp)
+                Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
                     Text(
                         state.currentTitle ?: "",

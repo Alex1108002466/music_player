@@ -10,8 +10,19 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
@@ -21,11 +32,14 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
-
-enum class Screen { LIBRARY, PLAYER, SETTINGS }
+import androidx.compose.ui.unit.IntSize
 
 class MainActivity : ComponentActivity() {
 
@@ -61,7 +75,10 @@ fun AppTheme(mode: String, content: @Composable () -> Unit) {
 
 @Composable
 fun App(state: UiState, vm: PlayerViewModel) {
-    var screen by rememberSaveable { mutableStateOf(Screen.LIBRARY) }
+    var showPlayer by rememberSaveable { mutableStateOf(false) }
+    var showSettings by rememberSaveable { mutableStateOf(false) }
+    var rootSize by remember { mutableStateOf(IntSize.Zero) }
+    var origin by remember { mutableStateOf(TransformOrigin.Center) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -79,22 +96,51 @@ fun App(state: UiState, vm: PlayerViewModel) {
     }
     val pickFolder = { folderLauncher.launch(null) }
 
-    BackHandler(enabled = screen != Screen.LIBRARY) { screen = Screen.LIBRARY }
+    BackHandler(enabled = showPlayer || showSettings) {
+        if (showSettings) showSettings = false else showPlayer = false
+    }
 
-    when (screen) {
-        Screen.LIBRARY -> LibraryScreen(
+    Box(Modifier.fillMaxSize().onSizeChanged { rootSize = it }) {
+        LibraryScreen(
             state = state,
             vm = vm,
             onPickFolder = pickFolder,
-            onOpenPlayer = { screen = Screen.PLAYER },
-            onOpenSettings = { screen = Screen.SETTINGS }
+            onOpenPlayer = { showPlayer = true },
+            onOpenSettings = { center ->
+                if (rootSize.width > 0 && rootSize.height > 0) {
+                    origin = TransformOrigin(center.x / rootSize.width, center.y / rootSize.height)
+                }
+                showSettings = true
+            }
         )
-        Screen.PLAYER -> PlayerScreen(state, vm, onBack = { screen = Screen.LIBRARY })
-        Screen.SETTINGS -> SettingsScreen(
-            state = state,
-            vm = vm,
-            onPickFolder = pickFolder,
-            onBack = { screen = Screen.LIBRARY }
-        )
+
+        // Плеер выезжает снизу
+        AnimatedVisibility(
+            visible = showPlayer,
+            enter = slideInVertically(animationSpec = tween(380), initialOffsetY = { it }),
+            exit = slideOutVertically(animationSpec = tween(320), targetOffsetY = { it })
+        ) {
+            Surface(Modifier.fillMaxSize()) {
+                PlayerScreen(state, vm, onBack = { showPlayer = false })
+            }
+        }
+
+        // Настройки раскрываются из кнопки на весь экран
+        AnimatedVisibility(
+            visible = showSettings,
+            enter = scaleIn(animationSpec = tween(380), initialScale = 0.05f, transformOrigin = origin) +
+                fadeIn(animationSpec = tween(220)),
+            exit = scaleOut(animationSpec = tween(300), targetScale = 0.05f, transformOrigin = origin) +
+                fadeOut(animationSpec = tween(260))
+        ) {
+            Surface(Modifier.fillMaxSize()) {
+                SettingsScreen(
+                    state = state,
+                    vm = vm,
+                    onPickFolder = pickFolder,
+                    onBack = { showSettings = false }
+                )
+            }
+        }
     }
 }

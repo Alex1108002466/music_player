@@ -31,6 +31,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private var scannedFolder: String? = null
     private var scannedRecursive: Boolean? = null
     private var folderName: String? = null
+    private var dragging = false
+    private var movedDuringDrag = false
 
     private val listener = object : Player.Listener {
         override fun onEvents(player: Player, events: Player.Events) {
@@ -146,6 +148,11 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun publish(s: AppSettings) {
+        if (dragging) {
+            // во время перетаскивания список не трогаем, чтобы он не дёргался
+            _ui.update { st -> st.copy(settings = s, folderName = folderName) }
+            return
+        }
         val arranged = arrange(rawTracks, s)
         _ui.update { st -> st.copy(tracks = arranged, settings = s, folderName = folderName) }
     }
@@ -229,16 +236,29 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------- порядок и настройки ----------
 
+    fun startDrag() {
+        dragging = true
+        movedDuringDrag = false
+    }
+
+    /** Меняет местами в списке и в очереди плеера; сохраняется порядок только по окончании перетаскивания. */
     fun move(from: Int, to: Int) {
         val list = _ui.value.tracks.toMutableList()
-        if (from !in list.indices || to !in list.indices) return
+        if (from !in list.indices || to !in list.indices || from == to) return
         val item = list.removeAt(from)
         list.add(to, item)
         controller?.let { c ->
             if (c.mediaItemCount == list.size) c.moveMediaItem(from, to)
         }
+        movedDuringDrag = true
         _ui.update { st -> st.copy(tracks = list) }
-        val order = list.joinToString("\n") { it.uri }
+    }
+
+    fun finishDrag() {
+        dragging = false
+        if (!movedDuringDrag) return
+        movedDuringDrag = false
+        val order = _ui.value.tracks.joinToString("\n") { it.uri }
         edit {
             it[Keys.ORDER] = order
             it[Keys.SORT] = "custom"
