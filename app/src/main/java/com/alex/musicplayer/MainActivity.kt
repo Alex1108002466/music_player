@@ -40,13 +40,17 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.IntSize
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 
 class MainActivity : ComponentActivity() {
 
     private val vm: PlayerViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        val splash = installSplashScreen()
         super.onCreate(savedInstanceState)
+        // заставка держится, пока не загружены настройки и список — без «мигания» пустого экрана
+        splash.setKeepOnScreenCondition { !vm.ui.value.ready }
         enableEdgeToEdge()
         setContent {
             val state by vm.ui.collectAsState()

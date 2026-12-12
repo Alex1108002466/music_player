@@ -160,12 +160,15 @@ fun LibraryScreen(
     ) { padding ->
         Box(Modifier.padding(padding).fillMaxSize()) {
             when {
+                !state.ready -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    if (state.loading) CircularProgressIndicator()
+                }
                 state.settings.folder == null -> EmptyState(
                     text = "Выберите папку с музыкой на телефоне",
                     buttonText = "Выбрать папку",
                     onClick = onPickFolder
                 )
-                state.loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                state.loading && state.tracks.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator()
                 }
                 state.tracks.isEmpty() -> EmptyState(

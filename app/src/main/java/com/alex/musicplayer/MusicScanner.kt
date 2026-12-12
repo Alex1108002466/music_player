@@ -64,7 +64,8 @@ object MusicScanner {
             title = if (title.isNullOrBlank()) fileName.substringBeforeLast('.') else title,
             artist = if (artist.isNullOrBlank()) "Неизвестный исполнитель" else artist,
             durationMs = duration,
-            fileName = fileName
+            fileName = fileName,
+            modified = file.lastModified()
         )
     }
 }

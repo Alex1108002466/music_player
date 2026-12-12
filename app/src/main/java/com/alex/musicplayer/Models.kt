@@ -7,7 +7,8 @@ data class Track(
     val title: String,
     val artist: String,
     val durationMs: Long,
-    val fileName: String
+    val fileName: String,
+    val modified: Long = 0L
 )
 
 data class AppSettings(
@@ -21,6 +22,7 @@ data class AppSettings(
 )
 
 data class UiState(
+    val ready: Boolean = false,
     val tracks: List<Track> = emptyList(),
     val loading: Boolean = false,
     val folderName: String? = null,

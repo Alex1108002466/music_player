@@ -7,9 +7,12 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "settings")
@@ -22,6 +25,8 @@ object Keys {
     val SHUFFLE = booleanPreferencesKey("shuffle")
     val REPEAT = intPreferencesKey("repeat")
     val SORT = stringPreferencesKey("sort")
+    val LAST_URI = stringPreferencesKey("last_uri")
+    val LAST_POS = longPreferencesKey("last_pos")
 }
 
 class SettingsStore(private val context: Context) {
@@ -36,9 +41,22 @@ class SettingsStore(private val context: Context) {
             repeat = p[Keys.REPEAT] ?: 0,
             sort = p[Keys.SORT] ?: "custom"
         )
-    }
+    }.distinctUntilChanged()
 
     suspend fun update(block: (MutablePreferences) -> Unit) {
         context.dataStore.edit { block(it) }
+    }
+
+    /** Последний играющий трек и позиция в нём. */
+    suspend fun lastPlayed(): Pair<String?, Long> {
+        val p = context.dataStore.data.first()
+        return Pair(p[Keys.LAST_URI], p[Keys.LAST_POS] ?: 0L)
+    }
+
+    suspend fun saveLastPlayed(uri: String, positionMs: Long) {
+        context.dataStore.edit {
+            it[Keys.LAST_URI] = uri
+            it[Keys.LAST_POS] = positionMs
+        }
     }
 }

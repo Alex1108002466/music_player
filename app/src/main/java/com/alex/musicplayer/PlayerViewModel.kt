@@ -14,11 +14,13 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
@@ -31,8 +33,15 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private var scannedFolder: String? = null
     private var scannedRecursive: Boolean? = null
     private var folderName: String? = null
+    private var firstEmission = true
     private var dragging = false
     private var movedDuringDrag = false
+
+    // последнее воспроизведение (для продолжения с того же места)
+    private var savedUri: String? = null
+    private var savedPos = 0L
+    private var settingsLoaded = false
+    private var restored = false
 
     private val listener = object : Player.Listener {
         override fun onEvents(player: Player, events: Player.Events) {
@@ -44,17 +53,14 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         connectController()
         startTicker()
 
+        // страховка: даже если что-то зависнет, через 3 секунды интерфейс всё равно появится
         viewModelScope.launch {
-            store.settings.collect { s ->
-                if (s.folder != scannedFolder || s.recursive != scannedRecursive) {
-                    scannedFolder = s.folder
-                    scannedRecursive = s.recursive
-                    rescan(s)
-                }
-                publish(s)
-                applyModes(s)
-                syncQueue()
-            }
+            delay(3000)
+            _ui.update { st -> st.copy(ready = true) }
+        }
+
+        viewModelScope.launch {
+            store.settings.collect { s -> handleSettings(s) }
         }
     }
 
@@ -69,6 +75,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             controller = c
             c.addListener(listener)
             applyModes(_ui.value.settings)
+            tryRestore()
             syncFromController()
             syncQueue()
         }, ContextCompat.getMainExecutor(app))
@@ -89,6 +96,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun syncFromController() {
         val c = controller ?: return
+        // пока очередь не восстановлена, не затираем показанный сохранённый трек
+        if (c.mediaItemCount == 0 && !restored) return
         val uri = c.currentMediaItem?.mediaId?.takeIf { id -> id.isNotEmpty() }
         val title = c.mediaMetadata.title?.toString()
         val artist = c.mediaMetadata.artist?.toString()
@@ -113,23 +122,77 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         if (c.repeatMode != s.repeat) c.repeatMode = s.repeat
     }
 
-    // ---------- список композиций ----------
+    // ---------- настройки, загрузка списка ----------
 
-    private suspend fun rescan(s: AppSettings) {
+    private suspend fun handleSettings(s: AppSettings) {
+        val app = getApplication<Application>()
+        val first = firstEmission
+        if (first) {
+            firstEmission = false
+            val last = store.lastPlayed()
+            savedUri = last.first
+            savedPos = last.second
+            settingsLoaded = true
+        }
+
+        var cacheUsed = false
+        val changed = first || s.folder != scannedFolder || s.recursive != scannedRecursive
+        if (changed) {
+            scannedFolder = s.folder
+            scannedRecursive = s.recursive
+            val folder = s.folder
+
+            if (first && folder != null) {
+                val cached = TrackCache.load(app, folder, s.recursive)
+                if (cached != null) {
+                    rawTracks = cached.tracks
+                    folderName = cached.folderName
+                    cacheUsed = true
+                }
+            }
+
+            if (cacheUsed) {
+                // мгновенно показываем сохранённый список и последний трек, обновляем в фоне
+                publish(s)
+                showSavedTrack()
+                tryRestore()
+                rescan(s, silent = true)
+            } else {
+                if (!first) {
+                    rawTracks = emptyList()
+                    _ui.update { st -> st.copy(tracks = emptyList()) }
+                }
+                rescan(s, silent = false)
+            }
+        }
+
+        publish(s)
+        if (first && !cacheUsed) showSavedTrack()
+        applyModes(s)
+        tryRestore()
+        syncQueue()
+    }
+
+    private suspend fun rescan(s: AppSettings, silent: Boolean) {
         val folder = s.folder
         if (folder == null) {
             rawTracks = emptyList()
             folderName = null
             return
         }
-        _ui.update { st -> st.copy(loading = true) }
+        if (!silent) _ui.update { st -> st.copy(loading = true) }
         val uri = Uri.parse(folder)
         val app = getApplication<Application>()
-        folderName = MusicScanner.folderName(app, uri)
-        rawTracks = try {
+        val name = withContext(Dispatchers.IO) { MusicScanner.folderName(app, uri) }
+        val scanned = try {
             MusicScanner.scan(app, uri, s.recursive)
         } catch (_: Exception) {
-            emptyList()
+            null
+        }
+        if (scanned != null) {
+            rawTracks = scanned
+            folderName = name
+            TrackCache.save(app, folder, s.recursive, name, scanned)
         }
         _ui.update { st -> st.copy(loading = false) }
     }
@@ -142,20 +205,70 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             val byUri = tracks.associateBy { it.uri }
             val saved = s.order.mapNotNull { byUri[it] }
             val savedSet = saved.map { it.uri }.toSet()
-            val rest = tracks.filter { it.uri !in savedSet }.sortedBy { it.fileName.lowercase() }
-            saved + rest
+            // новые файлы (которых ещё нет в сохранённом порядке) — сверху, самые свежие первыми
+            val fresh = tracks.filter { it.uri !in savedSet }.sortedByDescending { it.modified }
+            fresh + saved
         }
     }
 
     private fun publish(s: AppSettings) {
         if (dragging) {
             // во время перетаскивания список не трогаем, чтобы он не дёргался
-            _ui.update { st -> st.copy(settings = s, folderName = folderName) }
+            _ui.update { st -> st.copy(settings = s, folderName = folderName, ready = true) }
             return
         }
         val arranged = arrange(rawTracks, s)
-        _ui.update { st -> st.copy(tracks = arranged, settings = s, folderName = folderName) }
+        _ui.update { st ->
+            st.copy(tracks = arranged, settings = s, folderName = folderName, ready = true)
+        }
     }
+
+    // ---------- продолжение с места остановки ----------
+
+    /** Показывает в мини-плеере последний трек сразу при запуске, ещё до подключения к плееру. */
+    private fun showSavedTrack() {
+        val uri = savedUri ?: return
+        if (_ui.value.currentUri != null) return
+        val c = controller
+        if (c != null && c.mediaItemCount > 0) return
+        val track = rawTracks.firstOrNull { it.uri == uri } ?: return
+        _ui.update { st ->
+            st.copy(
+                currentUri = track.uri,
+                currentTitle = track.title,
+                currentArtist = track.artist,
+                positionMs = savedPos,
+                durationMs = track.durationMs,
+                isPlaying = false
+            )
+        }
+    }
+
+    /** Загружает в плеер последний трек на сохранённой позиции (без автозапуска). */
+    private fun tryRestore() {
+        if (restored) return
+        val c = controller ?: return
+        if (!settingsLoaded) return
+        if (c.mediaItemCount > 0) {
+            // сервис уже играет — ничего не трогаем
+            restored = true
+            return
+        }
+        val uri = savedUri
+        if (uri == null) {
+            restored = true
+            return
+        }
+        val tracks = _ui.value.tracks
+        if (tracks.isEmpty()) return
+        restored = true
+        val idx = tracks.indexOfFirst { it.uri == uri }
+        if (idx < 0) return
+        c.setMediaItems(tracks.map { toItem(it) }, idx, savedPos)
+        c.prepare()
+    }
+
+    // ---------- очередь ----------
 
     private fun toItem(t: Track): MediaItem =
         MediaItem.Builder()
@@ -196,6 +309,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         val c = controller ?: return
         val tracks = _ui.value.tracks
         if (index !in tracks.indices) return
+        restored = true
         if (queueMatches(c, tracks)) {
             c.seekTo(index, 0L)
         } else {
@@ -208,7 +322,12 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun togglePlay() {
         val c = controller ?: return
         if (c.mediaItemCount == 0) {
-            if (_ui.value.tracks.isNotEmpty()) playTrack(0)
+            tryRestore()
+            if (c.mediaItemCount > 0) {
+                c.play()
+            } else if (_ui.value.tracks.isNotEmpty()) {
+                playTrack(0)
+            }
             return
         }
         if (c.isPlaying) {
@@ -280,7 +399,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun rescanNow() {
         viewModelScope.launch {
             val s = _ui.value.settings
-            rescan(s)
+            rescan(s, silent = false)
             publish(s)
             syncQueue()
         }
