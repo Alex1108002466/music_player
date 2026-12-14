@@ -25,6 +25,7 @@ object Keys {
     val SHUFFLE = booleanPreferencesKey("shuffle")
     val REPEAT = intPreferencesKey("repeat")
     val SORT = stringPreferencesKey("sort")
+    val BOTTOM_UP = booleanPreferencesKey("bottom_up")
     val LAST_URI = stringPreferencesKey("last_uri")
     val LAST_POS = longPreferencesKey("last_pos")
 }
@@ -39,7 +40,9 @@ class SettingsStore(private val context: Context) {
             recursive = p[Keys.RECURSIVE] ?: true,
             shuffle = p[Keys.SHUFFLE] ?: false,
             repeat = p[Keys.REPEAT] ?: 0,
-            sort = p[Keys.SORT] ?: "custom"
+            bottomUp = p[Keys.BOTTOM_UP] ?: false,
+            // старая сортировка по исполнителю заменена на сортировку по дате
+            sort = (p[Keys.SORT] ?: "custom").let { if (it == "artist") "date" else it }
         )
     }.distinctUntilChanged()
 

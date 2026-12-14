@@ -77,8 +77,9 @@ fun SettingsScreen(
             SectionTitle("Порядок композиций")
             RadioRow("Мой порядок (ручная сортировка)", s.sort == "custom") { vm.setSort("custom") }
             RadioRow("По названию", s.sort == "title") { vm.setSort("title") }
-            RadioRow("По исполнителю", s.sort == "artist") { vm.setSort("artist") }
+            RadioRow("По дате добавления (новые сверху)", s.sort == "date") { vm.setSort("date") }
             RadioRow("По имени файла", s.sort == "file") { vm.setSort("file") }
+            RadioRow("По номеру в имени файла (снизу вверх)", s.sort == "number") { vm.setSort("number") }
             HorizontalDivider()
 
             SectionTitle("Воспроизведение")

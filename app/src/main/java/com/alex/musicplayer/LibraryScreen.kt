@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -44,27 +45,32 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.zIndex
-import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
 
 /** Состояние перетаскивания трека в списке. */
 private class ReorderState {
     var draggingKey by mutableStateOf<String?>(null)
-    var dragOffset by mutableFloatStateOf(0f)
-    var startTop = 0
-    var pendingIndex = -1
+    var fingerY by mutableFloatStateOf(0f)
+    var startY = 0f
+    var grabOffset = 0f   // где внутри строки её взяли пальцем
+    var itemHeight = 0
+    var pendingIndex = -1 // ждём, пока список перерисуется после перестановки
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -81,57 +87,74 @@ fun LibraryScreen(
     val haptic = LocalHapticFeedback.current
     var settingsCenter by remember { mutableStateOf(Offset.Zero) }
 
-    // Один шаг перетаскивания: если центр трека зашёл на соседний — меняем их местами.
-    val step: () -> Unit = {
-        val key = reorder.draggingKey
-        if (key != null) {
-            val infos = listState.layoutInfo.visibleItemsInfo
-            val dragged = infos.firstOrNull { it.key == key }
-            if (dragged != null) {
-                if (reorder.pendingIndex == dragged.index) reorder.pendingIndex = -1
-                if (reorder.pendingIndex == -1) {
-                    val center = reorder.startTop + reorder.dragOffset + dragged.size / 2f
-                    val target = infos.firstOrNull {
-                        it.key != key && center >= it.offset && center < it.offset + it.size
-                    }
-                    if (target != null) {
-                        reorder.pendingIndex = target.index
-                        vm.move(dragged.index, target.index)
-                    }
-                }
-            }
+    // Один шаг перетаскивания: ставим трек на место строки, над которой он сейчас находится.
+    val step: () -> Unit = step@{
+        val key = reorder.draggingKey ?: return@step
+        val info = listState.layoutInfo
+        val items = info.visibleItemsInfo
+        if (items.isEmpty()) return@step
+
+        if (reorder.pendingIndex != -1) {
+            val moved = items.firstOrNull { it.index == reorder.pendingIndex }
+            if (moved != null && moved.key != key) return@step
+            reorder.pendingIndex = -1
         }
+
+        // палец может уйти за пределы списка - тогда берём крайнюю строку
+        val center = (reorder.fingerY - reorder.grabOffset + reorder.itemHeight / 2f)
+            .coerceIn(0f, (info.viewportSize.height - 1).coerceAtLeast(0).toFloat())
+        val target = items.firstOrNull { center >= it.offset && center < it.offset + it.size }
+            ?: if (center < items.first().offset) items.first() else items.last()
+        if (target.key == key) return@step
+
+        val tracks = vm.ui.value.tracks
+        val from = tracks.indexOfFirst { it.uri == key }
+        val to = tracks.indexOfFirst { it.uri == target.key }
+        if (from < 0 || to < 0) return@step
+
+        reorder.pendingIndex = to
+        // не даём списку "прыгнуть" вслед за переставленной верхней строкой
+        listState.requestScrollToItem(
+            listState.firstVisibleItemIndex,
+            listState.firstVisibleItemScrollOffset
+        )
+        vm.move(from, to)
     }
 
     val endDrag: () -> Unit = {
         if (reorder.draggingKey != null) {
+            step()
             reorder.draggingKey = null
-            reorder.dragOffset = 0f
+            reorder.pendingIndex = -1
             vm.finishDrag()
         }
     }
 
-    // Автопрокрутка, пока трек держат у верхнего/нижнего края.
+    // Автопрокрутка, пока палец у верхнего/нижнего края (или за ним). Чем ближе к краю, тем быстрее.
+    val density = LocalDensity.current
+    val touchSlop = LocalViewConfiguration.current.touchSlop
     LaunchedEffect(reorder.draggingKey) {
         if (reorder.draggingKey == null) return@LaunchedEffect
+        val edge = with(density) { 96.dp.toPx() }
+        val maxSpeed = with(density) { 1500.dp.toPx() } // пикселей в секунду
+        var last = withFrameNanos { it }
         while (true) {
-            val info = listState.layoutInfo
-            val dragged = info.visibleItemsInfo.firstOrNull { it.key == reorder.draggingKey }
-            if (dragged != null) {
-                val top = reorder.startTop + reorder.dragOffset
-                val bottom = top + dragged.size
-                val height = info.viewportSize.height
-                val delta = when {
-                    top < 100f -> -14f
-                    bottom > height - 100f -> 14f
-                    else -> 0f
-                }
-                if (delta != 0f) {
-                    listState.dispatchRawDelta(delta)
-                    step()
-                }
+            val now = withFrameNanos { it }
+            val seconds = ((now - last) / 1_000_000_000f).coerceAtMost(0.05f)
+            last = now
+
+            val height = listState.layoutInfo.viewportSize.height
+            val y = reorder.fingerY
+            // прокручиваем, только если палец действительно тянут в эту сторону
+            val strength = when {
+                y < edge && y < reorder.startY - touchSlop ->
+                    -((edge - y) / edge).coerceIn(0.1f, 1f)
+                y > height - edge && y > reorder.startY + touchSlop ->
+                    ((y - (height - edge)) / edge).coerceIn(0.1f, 1f)
+                else -> 0f
             }
-            delay(16)
+            if (strength != 0f) listState.dispatchRawDelta(strength * maxSpeed * seconds)
+            step()
         }
     }
 
@@ -176,60 +199,70 @@ fun LibraryScreen(
                     buttonText = "Выбрать другую папку",
                     onClick = onPickFolder
                 )
-                else -> LazyColumn(
-                    state = listState,
-                    userScrollEnabled = reorder.draggingKey == null,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .pointerInput(Unit) {
-                            detectDragGesturesAfterLongPress(
-                                onDragStart = { offset ->
-                                    val y = offset.y.toInt()
-                                    val item = listState.layoutInfo.visibleItemsInfo.firstOrNull {
-                                        y >= it.offset && y < it.offset + it.size
-                                    }
-                                    val key = item?.key as? String
-                                    if (item != null && key != null) {
-                                        reorder.draggingKey = key
-                                        reorder.dragOffset = 0f
-                                        reorder.startTop = item.offset
-                                        reorder.pendingIndex = -1
-                                        vm.startDrag()
-                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    }
+                else -> {
+                    LazyColumn(
+                        state = listState,
+                        userScrollEnabled = reorder.draggingKey == null,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(Unit) {
+                                detectDragGesturesAfterLongPress(
+                                    onDragStart = { offset ->
+                                        val y = offset.y.toInt()
+                                        val item = listState.layoutInfo.visibleItemsInfo.firstOrNull {
+                                            y >= it.offset && y < it.offset + it.size
+                                        }
+                                        val key = item?.key as? String
+                                        if (item != null && key != null) {
+                                            reorder.fingerY = offset.y
+                                            reorder.startY = offset.y
+                                            reorder.grabOffset = offset.y - item.offset
+                                            reorder.itemHeight = item.size
+                                            reorder.pendingIndex = -1
+                                            reorder.draggingKey = key
+                                            vm.startDrag()
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        }
+                                    },
+                                    onDrag = { change, amount ->
+                                        change.consume()
+                                        if (reorder.draggingKey != null) reorder.fingerY += amount.y
+                                    },
+                                    onDragEnd = { endDrag() },
+                                    onDragCancel = { endDrag() }
+                                )
+                            }
+                    ) {
+                        itemsIndexed(state.tracks, key = { _, t -> t.uri }) { index, track ->
+                            TrackRow(
+                                // на месте перетаскиваемого трека оставляем пустой промежуток
+                                modifier = if (track.uri == reorder.draggingKey) {
+                                    Modifier.alpha(0f)
+                                } else {
+                                    Modifier.animateItem()
                                 },
-                                onDrag = { change, amount ->
-                                    change.consume()
-                                    if (reorder.draggingKey != null) {
-                                        reorder.dragOffset += amount.y
-                                        step()
-                                    }
-                                },
-                                onDragEnd = { endDrag() },
-                                onDragCancel = { endDrag() }
+                                track = track,
+                                isCurrent = track.uri == state.currentUri,
+                                isDragging = false,
+                                onClick = { vm.playTrack(index) }
                             )
                         }
-                ) {
-                    itemsIndexed(state.tracks, key = { _, t -> t.uri }) { index, track ->
-                        val isDragging = track.uri == reorder.draggingKey
+                    }
+
+                    // Копия строки, которая следует за пальцем и не зависит от прокрутки списка.
+                    val dragged = state.tracks.firstOrNull { it.uri == reorder.draggingKey }
+                    if (dragged != null) {
                         TrackRow(
-                            modifier = if (isDragging) {
-                                Modifier
-                                    .zIndex(1f)
-                                    .graphicsLayer {
-                                        val info = listState.layoutInfo.visibleItemsInfo
-                                            .firstOrNull { it.key == track.uri }
-                                        translationY = if (info != null) {
-                                            reorder.startTop + reorder.dragOffset - info.offset
-                                        } else 0f
-                                    }
-                            } else {
-                                Modifier.animateItem()
+                            modifier = Modifier.offset {
+                                val maxTop = (listState.layoutInfo.viewportSize.height - reorder.itemHeight)
+                                    .coerceAtLeast(0)
+                                val top = (reorder.fingerY - reorder.grabOffset).roundToInt()
+                                IntOffset(0, top.coerceIn(0, maxTop))
                             },
-                            track = track,
-                            isCurrent = track.uri == state.currentUri,
-                            isDragging = isDragging,
-                            onClick = { vm.playTrack(index) }
+                            track = dragged,
+                            isCurrent = dragged.uri == state.currentUri,
+                            isDragging = true,
+                            onClick = {}
                         )
                     }
                 }

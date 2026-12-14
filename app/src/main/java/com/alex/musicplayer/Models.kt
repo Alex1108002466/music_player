@@ -18,7 +18,8 @@ data class AppSettings(
     val recursive: Boolean = true,
     val shuffle: Boolean = false,
     val repeat: Int = Player.REPEAT_MODE_OFF,
-    val sort: String = "custom"     // custom | title | artist | file
+    val bottomUp: Boolean = false,  // играть список снизу вверх
+    val sort: String = "custom"     // custom | title | date | file | number
 )
 
 data class UiState(

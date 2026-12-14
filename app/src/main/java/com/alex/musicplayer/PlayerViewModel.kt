@@ -199,8 +199,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun arrange(tracks: List<Track>, s: AppSettings): List<Track> = when (s.sort) {
         "title" -> tracks.sortedBy { it.title.lowercase() }
-        "artist" -> tracks.sortedWith(compareBy<Track>({ it.artist.lowercase() }, { it.title.lowercase() }))
+        "date" -> tracks.sortedWith(compareByDescending<Track> { it.modified }.thenBy { it.fileName.lowercase() })
         "file" -> tracks.sortedBy { it.fileName.lowercase() }
+        "number" -> sortByNumberBottomUp(tracks)
         else -> {
             val byUri = tracks.associateBy { it.uri }
             val saved = s.order.mapNotNull { byUri[it] }
@@ -259,7 +260,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             restored = true
             return
         }
-        val tracks = _ui.value.tracks
+        val tracks = queueTracks()
         if (tracks.isEmpty()) return
         restored = true
         val idx = tracks.indexOfFirst { it.uri == uri }
@@ -269,6 +270,16 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // ---------- очередь ----------
+
+    /** Порядок воспроизведения: в режиме "снизу вверх" он обратный тому, что на экране. */
+    private fun queueTracks(): List<Track> {
+        val st = _ui.value
+        return if (st.settings.bottomUp) st.tracks.asReversed() else st.tracks
+    }
+
+    /** Переводит номер строки на экране в номер в очереди плеера (и обратно). */
+    private fun queueIndex(screenIndex: Int): Int =
+        if (_ui.value.settings.bottomUp) _ui.value.tracks.lastIndex - screenIndex else screenIndex
 
     private fun toItem(t: Track): MediaItem =
         MediaItem.Builder()
@@ -295,7 +306,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private fun syncQueue() {
         val c = controller ?: return
         if (c.mediaItemCount == 0) return
-        val tracks = _ui.value.tracks
+        val tracks = queueTracks()
         if (queueMatches(c, tracks)) return
         val currentId = c.currentMediaItem?.mediaId
         val idx = tracks.indexOfFirst { it.uri == currentId }
@@ -307,13 +318,14 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     fun playTrack(index: Int) {
         val c = controller ?: return
-        val tracks = _ui.value.tracks
+        val tracks = queueTracks()
         if (index !in tracks.indices) return
+        val start = queueIndex(index)
         restored = true
         if (queueMatches(c, tracks)) {
-            c.seekTo(index, 0L)
+            c.seekTo(start, 0L)
         } else {
-            c.setMediaItems(tracks.map { toItem(it) }, index, 0L)
+            c.setMediaItems(tracks.map { toItem(it) }, start, 0L)
         }
         c.prepare()
         c.play()
@@ -326,7 +338,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             if (c.mediaItemCount > 0) {
                 c.play()
             } else if (_ui.value.tracks.isNotEmpty()) {
-                playTrack(0)
+                playTrack(queueIndex(0))
             }
             return
         }
@@ -367,7 +379,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         val item = list.removeAt(from)
         list.add(to, item)
         controller?.let { c ->
-            if (c.mediaItemCount == list.size) c.moveMediaItem(from, to)
+            if (c.mediaItemCount == list.size) c.moveMediaItem(queueIndex(from), queueIndex(to))
         }
         movedDuringDrag = true
         _ui.update { st -> st.copy(tracks = list) }
@@ -419,7 +431,11 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         edit { it[Keys.REPEAT] = next }
     }
 
-    fun setSort(v: String) = edit { it[Keys.SORT] = v }
+    fun setSort(v: String) = edit {
+        it[Keys.SORT] = v
+        // после ручной перестановки направление сохраняется, меняется только при выборе сортировки
+        if (v != "custom") it[Keys.BOTTOM_UP] = v == "number"
+    }
     fun setTheme(v: String) = edit { it[Keys.THEME] = v }
     fun setRecursive(v: Boolean) = edit { it[Keys.RECURSIVE] = v }
 
